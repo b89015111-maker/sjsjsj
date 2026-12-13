@@ -1873,7 +1873,175 @@ addEventListener('resize',dock);
 addEventListener('load',dock);
 scrollTo(0,0);dock();setTimeout(dock,300);
 }
+</script> <style>
+.sheet{position:fixed;inset:0;z-index:6200;background:var(--bg);overflow:auto;padding:calc(12px + env(safe-area-inset-top)) 12px calc(20px + env(safe-area-inset-bottom));text-align:center}
+.sheet div{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;align-items:center;margin:8px 0}
+.sheet .three{display:grid;grid-template-columns:repeat(3,1fr)}
+.sheet button{min-height:44px;font-weight:800}.sheet button.set{background:var(--val);color:#000}
+.sheet canvas{max-width:100%;max-height:52vh;touch-action:none;background:repeating-conic-gradient(#555 0 25%,#333 0 50%) 0 0/20px 20px}
+</style>
+<script>
+'use strict';
+{
+const make=(tag,parent,props)=>{const e=Object.assign(document.createElement(tag),props);parent.appendChild(e);return e};
+const canvas=(w,h)=>Object.assign(document.createElement('canvas'),{width:w,height:h});
+const cache=new Map();
+
+/* Remove colours: auto floods in from the edges, picked colours go everywhere */
+function keyOut(x,w,h,cut){
+  const im=x.getImageData(0,0,w,h),d=im.data,tol=cut.tol*cut.tol*3;
+  const near=(i,c)=>(d[i]-c[0])**2+(d[i+1]-c[1])**2+(d[i+2]-c[2])**2<=tol;
+  if(cut.auto){
+    const edge=[],bins={};
+    for(let p=0;p<w;p++)edge.push(p,(h-1)*w+p);
+    for(let p=0;p<h;p++)edge.push(p*w,p*w+w-1);
+    for(const p of edge){const i=p*4,k=(d[i]>>5)+','+(d[i+1]>>5)+','+(d[i+2]>>5),b=bins[k]||(bins[k]=[0,0,0,0]);b[0]+=d[i];b[1]+=d[i+1];b[2]+=d[i+2];b[3]++}
+    const cols=Object.values(bins).sort((a,b)=>b[3]-a[3]).slice(0,4).map(b=>[b[0]/b[3],b[1]/b[3],b[2]/b[3]]);
+    const seen=new Uint8Array(w*h),stack=edge.slice(),gone=[];
+    while(stack.length){
+      const p=stack.pop();if(seen[p])continue;seen[p]=1;
+      if(!cols.some(c=>near(p*4,c)))continue;
+      gone.push(p);
+      if(p%w)stack.push(p-1);if(p%w<w-1)stack.push(p+1);if(p>=w)stack.push(p-w);if(p<w*(h-1))stack.push(p+w);
+    }
+    for(const p of gone)d[p*4+3]=0;
+  }
+  for(const c of cut.keys)for(let i=0;i<d.length;i+=4)if(near(i,c))d[i+3]=0;
+  x.putImageData(im,0,0);
+}
+function process(l,m){
+  const mw=m.videoWidth||m.naturalWidth,mh=m.videoHeight||m.naturalHeight;if(!mw||!mh)return null;
+  const video=m.tagName==='VIDEO',k=Math.min(1,(video?480:960)/Math.max(mw,mh)),w=Math.round(mw*k),h=Math.round(mh*k),cut=l.cut;
+  let c=cache.get(l.id);
+  const key=JSON.stringify([l.mid,cut.auto,cut.keys,cut.tol,video?m.currentTime:0]);
+  if(!c||c.key!==key){
+    c={key,orig:canvas(w,h),base:canvas(w,h),out:canvas(w,h)};
+    c.orig.getContext('2d').drawImage(m,0,0,w,h);
+    const x=c.base.getContext('2d',{willReadFrequently:true});x.drawImage(c.orig,0,0);
+    if(cut.auto||cut.keys.length)keyOut(x,w,h,cut);
+    cache.set(l.id,c);
+  }
+  const g=c.out.getContext('2d');g.clearRect(0,0,w,h);g.drawImage(c.base,0,0);
+  for(const s of cut.strokes){
+    g.save();g.lineCap=g.lineJoin='round';g.lineWidth=s.r*Math.max(w,h)*2;
+    if(s.restore)g.strokeStyle=g.createPattern(c.orig,'no-repeat');else g.globalCompositeOperation='destination-out';
+    g.beginPath();g.moveTo(s.pts[0][0]*w,s.pts[0][1]*h);s.pts.forEach(p=>g.lineTo(p[0]*w+.01,p[1]*h));g.stroke();g.restore();
+  }
+  c.out.naturalWidth=w;c.out.naturalHeight=h;
+  return c;
+}
+const oShape=shape;
+shape=function(g,l,W,H,lt,mo){
+  const m=media[l.mid];
+  const c=l.type==='media'&&l.cut&&m&&process(l,m);
+  if(c)media[l.mid]=c.out;
+  try{oShape(g,l,W,H,lt,mo)}finally{if(c)media[l.mid]=m}
+};
+
+function sheet(title){
+  setPlay(false);
+  const s=make('section',document.body,{className:'sheet'});
+  make('b',s,{textContent:title});
+  return s;
+}
+function cutout(){
+  const l=cur(),m=l&&media[l.mid];
+  if(!l||l.type!=='media'||!m)return alertBox('Tap a photo or video clip first.');
+  if(l.lock)return alertBox('Unlock this layer first.');
+  push();l.cut=l.cut||{auto:false,keys:[],tol:36,strokes:[]};
+  const s=sheet('Remove background'),view_=make('canvas',s),tools=make('div',s),sliders=make('div',s),foot=make('div',s);
+  const hint=make('p',s,{textContent:'Auto works best on plain backgrounds.'});
+  let mode='erase',size=.04,stroke=null;const tabs={};
+  const paint=()=>{const c=process(l,m);if(!c)return;view_.width=c.out.width;view_.height=c.out.height;view_.getContext('2d').drawImage(c.out,0,0)};
+  const change=fn=>{push();fn();paint();triggerAutosave()};
+  const button=(parent,text,fn)=>make('button',parent,{textContent:text,onclick:fn});
+  const auto=button(tools,'Auto',()=>{change(()=>l.cut.auto=!l.cut.auto);auto.classList.toggle('set',l.cut.auto)});
+  auto.classList.toggle('set',l.cut.auto);
+  for(const [k,label] of [['pick','Tap colour'],['erase','Eraser'],['restore','Restore']])
+    tabs[k]=button(tools,label,()=>{mode=k;for(const n in tabs)tabs[n].classList.toggle('set',n===k)});
+  tabs.erase.classList.add('set');
+  const slider=(label,min,max,step,value,fn)=>{make('span',sliders,{textContent:label});const r=make('input',sliders,{type:'range',min,max,step});r.value=value;r.onchange=()=>fn(+r.value)};
+  slider('Strength',5,120,1,l.cut.tol,v=>change(()=>l.cut.tol=v));
+  slider('Brush',.01,.15,.005,size,v=>size=v);
+  button(foot,'Undo stroke',()=>change(()=>l.cut.strokes.pop()));
+  button(foot,'Reset',()=>{change(()=>l.cut={auto:false,keys:[],tol:36,strokes:[]});auto.classList.remove('set')});
+  button(foot,'Done',()=>{s.remove();ui();triggerAutosave()});
+  const at_=e=>{const r=view_.getBoundingClientRect();return[clamp((e.clientX-r.left)/r.width,0,1),clamp((e.clientY-r.top)/r.height,0,1)]};
+  view_.onpointerdown=e=>{
+    const p=at_(e);view_.setPointerCapture(e.pointerId);
+    if(mode==='pick'){
+      const o=cache.get(l.id).orig,rgb=o.getContext('2d').getImageData(Math.min(o.width-1,p[0]*o.width|0),Math.min(o.height-1,p[1]*o.height|0),1,1).data;
+      return change(()=>l.cut.keys.push([rgb[0],rgb[1],rgb[2]]));
+    }
+    change(()=>l.cut.strokes.push(stroke={r:size,restore:mode==='restore',pts:[p]}));
+  };
+  view_.onpointermove=e=>{if(stroke){stroke.pts.push(at_(e));paint()}};
+  view_.onpointerup=view_.onpointercancel=()=>{stroke=null;triggerAutosave()};
+  if(m.tagName==='VIDEO')hint.textContent+=' On video, brush strokes stay in the same place on every frame.';
+  paint();
+}
+
+/* Each preset is name, then effects as type:strength:colour. Shake uses its own preset names */
+const LOOKS=`Dreamy|glow:.3|vignette:.4
+Neon Night|neon:.5|vignette:.5
+VHS Tape|vhs:.5|rgbsplit:.2|film grain:.4
+Old Film|mono|film grain:.7|vignette:.6
+Noir|mono|vignette:.9
+Glitch Hit|glitch:.6|rgbsplit:.4|Jitter
+Cyberpunk|duotone:.6|chromatic pulse:.3|scanlines:.2
+Retro TV|crt curve:.6|scanlines:.4
+Earthquake|motion blur:.15|Quake
+Handheld|film grain:.2|Handheld
+Bass Drop|zoomblur:.4|Punch
+Flash Hit|flash:.7|Punch
+Rainbow Pop|rainbow:.4|glow:.3
+Party|rainbow:.5|strobe:.2
+Sticker|outline:.4|longshadow:.2
+Comic|posterize:.3|halftone:.2:#111111
+Pop Art|posterize:.5|duotone:.4
+Ghost|echo:.4|blur:.1
+Speed|motion blur:.5|zoomblur:.2
+Light Trail|trail:.5|glow:.3
+Mirror World|mirror
+Kaleidoscope|kaleido:.3
+Pixel Game|pixel:.3
+Underwater|ripple:.4|tint:.35:#1e90ff
+Heat Wave|wave:.25|tint:.25:#ff7a1a
+X-Ray|mono|invert
+Golden Hour|tint:.25:#ffb347|glow:.2|vignette:.3
+Ice Cold|tint:.3:#7fd4ff|glow:.2
+3D Glasses|3d glasses:.3
+Hologram|tint:.5:#35f2ff|scanlines:.3|Jitter
+Oil Painting|oil paint:.5`.split('\n').map(r=>r.split('|'));
+function presets(){
+  const l=cur();
+  if(!l)return alertBox('Tap a clip first.');
+  if(l.lock)return alertBox('Unlock this layer first.');
+  const s=sheet('Presets'),grid=make('div',s,{className:'three'});
+  const apply=list=>{
+    push();
+    l.underClips=list.map(part=>{
+      const [type,amt,color]=part.split(':'),shake=PRESET[type];
+      return normUnderClip(Object.assign({type:shake?'shake':type,start:0,len:l.len,amt:+(amt||.6)},color&&{color},shake),l);
+    });
+    s.remove();ui();triggerAutosave();
+  };
+  LOOKS.forEach(([name,...list])=>make('button',grid,{textContent:name,onclick:()=>apply(list)}));
+  make('button',grid,{textContent:'No effects',onclick:()=>apply([])});
+  make('button',s,{textContent:'Close',onclick:()=>s.remove()});
+}
+
+const rail=$('rail');
+[['Cutout',cutout,'<circle cx="12" cy="8" r="4"/><path d="M4 21c1-9 15-9 16 0"/><path d="M3 3h3M18 3h3M3 9v2M21 9v2"/>'],
+ ['Presets',presets,'<path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2zM19 16v5M16.500 18.500h5"/>']
+].reverse().forEach(([name,fn,path_])=>{
+  const b=document.createElement('button');
+  b.innerHTML='<svg viewBox="0 0 24 24">'+path_+'</svg><span>'+name+'</span>';
+  b.setAttribute('aria-label',name);b.onclick=fn;rail.insertBefore(b,rail.children[1]||null);
+});
+}
 </script>
+
 
 
 
